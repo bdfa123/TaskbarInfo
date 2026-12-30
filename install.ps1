@@ -31,15 +31,15 @@ if ($ElevatedForUser) {
         }
         if (-not $Uninstall) {
             Rename-Item "$dest.new" $dest
+            # 计划任务的优先级默认低于正常，登录时或游戏占满 CPU 时会被挤住（温度会变成“—”），所以两个都改成正常
             Register-ScheduledTask $sensor `
                 -Action (New-ScheduledTaskAction -Execute $exe -Argument '--sensor') `
                 -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $ElevatedForUser) `
                 -Principal (New-ScheduledTaskPrincipal -UserId $ElevatedForUser -LogonType Interactive -RunLevel Highest) `
                 -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-                    -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)) `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 5 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)) `
                 -Description '读取 CPU 和主板的温度、功耗、风扇、电压，供任务栏组件 TaskbarInfo 显示' | Out-Null
             # 界面不用注册表的 Run 自启：Windows 会让那些程序排队一个个启动，常常要等几分钟
-            # 计划任务的优先级默认低于正常，登录时会被别的程序挤住，所以改成正常
             Register-ScheduledTask $ui `
                 -Action (New-ScheduledTaskAction -Execute $exe) `
                 -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $ElevatedForUser) `

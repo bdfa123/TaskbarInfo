@@ -195,6 +195,17 @@ public class ResilienceTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => receiving.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    /// <summary>计划任务不写优先级就低于正常。读温度要逐个核心切过去读，核心被游戏占满时轮不到，界面等 10 秒没数据就显示“—”。</summary>
+    [Fact]
+    public void InstalledTasksRunAtNormalPriority()
+    {
+        var tasks = File.ReadAllText(InstallScript()).Split("Register-ScheduledTask $")[1..];
+        Assert.Equal(2, tasks.Length);
+        Assert.All(tasks, t => Assert.Matches(@"New-ScheduledTaskSettingsSet[^)]*(\([^)]*\)[^)]*)*-Priority [456]\b", t));
+    }
+    static string InstallScript([System.Runtime.CompilerServices.CallerFilePath] string here = "") =>
+        Path.Combine(Path.GetDirectoryName(here)!, "..", "install.ps1");
+
     public class Broken : System.Reflection.DispatchProxy
     {
         protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args) => throw new InvalidOperationException("驱动出错");
