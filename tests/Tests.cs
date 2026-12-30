@@ -226,28 +226,36 @@ public class FreeAreaTests
     static (string, string, System.Windows.Rect) B(string id, double left, double right, string type = "Taskbar.TaskListButtonAutomationPeer") =>
         (id, type, new(left, 2088, right - left, 72));
     const string Tray = "SystemTray.NormalButton";
+    static readonly Native.RECT Bar = new() { Left = 0, Top = 2088, Right = 3840, Bottom = 2160 };
 
     /// <summary>数字来自这台电脑的真实任务栏。</summary>
     [Fact]
-    public void Centered() => Assert.Equal(new BarWindow.FreeArea(237, 1322, 2518, 3357), BarWindow.FreeArea.From(
+    public void Centered() => Assert.Equal(new BarWindow.FreeArea(237, 1322, 2518, 3357), BarWindow.FreeArea.From(Bar,
         [B("WidgetsButton", 9, 237, "ToggleButton"), B("StartButton", 1322, 1390, "ToggleButton"), B("SearchButton", 1393, 1723, "ToggleButton"),
          B("Appid: Chrome", 1858, 1924), B("Appid: X", 2452, 2518), B("SystemTrayIcon", 3357, 3405, Tray), B("NotifyItemIcon", 3405, 3453, Tray)]));
 
     [Fact]
-    public void LeftAlignedPutsWidgetsNextToTheTray() => Assert.Equal(new BarWindow.FreeArea(0, 6, 800, 3000), BarWindow.FreeArea.From(
+    public void LeftAlignedPutsWidgetsNextToTheTray() => Assert.Equal(new BarWindow.FreeArea(0, 6, 800, 3000), BarWindow.FreeArea.From(Bar,
         [B("StartButton", 6, 74, "ToggleButton"), B("Appid: X", 734, 800), B("WidgetsButton", 3000, 3340, "ToggleButton"), B("SystemTrayIcon", 3357, 3405, Tray)]));
 
     [Fact]
-    public void WithoutWidgets() => Assert.Equal(new BarWindow.FreeArea(0, 1322, 1390, 3357), BarWindow.FreeArea.From(
+    public void WithoutWidgets() => Assert.Equal(new BarWindow.FreeArea(0, 1322, 1390, 3357), BarWindow.FreeArea.From(Bar,
         [B("StartButton", 1322, 1390, "ToggleButton"), B("SystemTrayIcon", 3357, 3405, Tray)]));
+
+    /// <summary>搜索刚弹出的一瞬间真的读到过：357 个按钮，“开始”在 -2165，托盘在 -155。照着摆，信息栏会消失 3 秒。</summary>
+    [Fact]
+    public void ButtonsOutsideTheTaskbarAreIgnored() => Assert.Equal(new BarWindow.FreeArea(237, 1322, 2518, 3357), BarWindow.FreeArea.From(Bar,
+        [B("WidgetsButton", -2680, -2452, "ToggleButton"), B("StartButton", -2165, -2097, "ToggleButton"), B("SystemTrayIcon", -155, -107, Tray),
+         ("Close", "Button", new(3700, 0, 140, 60)), ("Appid: Y", "Taskbar.TaskListButtonAutomationPeer", new(3000, -72, 66, 72)),
+         B("WidgetsButton", 9, 237, "ToggleButton"), B("StartButton", 1322, 1390, "ToggleButton"), B("Appid: X", 2452, 2518), B("SystemTrayIcon", 3357, 3405, Tray)]));
 
     /// <summary>explorer 重启到一半时读到的不完整结果不能用，否则会盖住图标。</summary>
     [Fact]
     public void IncompleteTaskbarIsIgnored()
     {
-        Assert.Null(BarWindow.FreeArea.From([]));
-        Assert.Null(BarWindow.FreeArea.From([B("StartButton", 1322, 1390, "ToggleButton")]));
-        Assert.Null(BarWindow.FreeArea.From([B("SystemTrayIcon", 3357, 3405, Tray)]));
+        Assert.Null(BarWindow.FreeArea.From(Bar, []));
+        Assert.Null(BarWindow.FreeArea.From(Bar, [B("StartButton", 1322, 1390, "ToggleButton")]));
+        Assert.Null(BarWindow.FreeArea.From(Bar, [B("SystemTrayIcon", 3357, 3405, Tray)]));
     }
 }
 
@@ -1944,16 +1952,10 @@ public class UiTests(UiApp ui) : IClassFixture<UiApp>
     [Fact]
     public Task OrderChangeIsNoticedWithoutAForegroundChange() => ui.RunAsync(async () =>
     {
-        System.Windows.Window New() => new()
-        {
-            WindowStartupLocation = System.Windows.WindowStartupLocation.Manual, WindowStyle = System.Windows.WindowStyle.None,
-            Left = -20000, Width = 50, Height = 50, Topmost = true, ShowActivated = false, ShowInTaskbar = false,
-        };
-        var (below, above) = (New(), New());
+        var (below, above) = (Offscreen(), Offscreen());
         below.Show();
         above.Show();
         await Task.Delay(200);
-        nint Handle(System.Windows.Window w) => new System.Windows.Interop.WindowInteropHelper(w).Handle;
         Assert.True(Native.IsAbove(Handle(above), Handle(below)));
         var noticed = false;
         Hooks.Add(Native.OnOrderChanged(() => noticed |= Native.IsAbove(Handle(below), Handle(above))));
@@ -1963,6 +1965,105 @@ public class UiTests(UiApp ui) : IClassFixture<UiApp>
         above.Close();
         Assert.True(noticed);
     });
+
+    static System.Windows.Window Offscreen() => new()
+    {
+        WindowStartupLocation = System.Windows.WindowStartupLocation.Manual, WindowStyle = System.Windows.WindowStyle.None,
+        Left = -20000, Width = 50, Height = 50, Topmost = true, ShowActivated = false, ShowInTaskbar = false,
+    };
+    static nint Handle(System.Windows.Window w) => new System.Windows.Interop.WindowInteropHelper(w).Handle;
+
+    /// <summary>打开搜索或开始菜单时，系统会把任务栏提到更高的层级；信息栏不跟着上去，就被整条盖住。</summary>
+    [Fact]
+    public void BarRisesTogetherWithTheTaskbar() => ui.Run(() =>
+    {
+        var (tray, bar) = (Offscreen(), Offscreen());
+        tray.Show();
+        bar.Show();
+        nint owner = 0;
+        BarWindow.StickTo(Handle(tray), Handle(bar), ref owner, -20000, 0);
+        Native.SetWindowPos(Handle(tray), Native.HWND_TOPMOST, -20000, 0, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        var covered = Native.IsAbove(Handle(tray), Handle(bar)); // 立刻看，不等定时器和通知来补救
+        bar.Close();
+        tray.Close();
+        Assert.False(covered);
+    });
+
+    /// <summary>开始菜单打开时系统会说信息栏没有主人，其实还有。那时再认一次会真的断开，从此盖在下面。换了任务栏才重新认。</summary>
+    [Fact]
+    public void OwnerIsSetOncePerTaskbar() => ui.Run(() =>
+    {
+        var (tray, restarted, bar) = (Offscreen(), Offscreen(), Offscreen());
+        tray.Show();
+        restarted.Show();
+        bar.Show();
+        nint owner = 0;
+        BarWindow.StickTo(Handle(tray), Handle(bar), ref owner, -20000, 0);
+        Native.SetOwner(Handle(bar), 0); // 装作系统说没有主人
+        BarWindow.StickTo(Handle(tray), Handle(bar), ref owner, -20000, 0);
+        var again = Native.OwnerOf(Handle(bar));
+        BarWindow.StickTo(Handle(restarted), Handle(bar), ref owner, -20000, 0);
+        var moved = Native.OwnerOf(Handle(bar)) == Handle(restarted);
+        bar.Close();
+        restarted.Close();
+        tray.Close();
+        Assert.Equal(0, again);
+        Assert.True(moved);
+    });
+
+    /// <summary>输入队列连着的话，信息栏一卡住，任务栏就收不到点击。</summary>
+    [Fact]
+    public void TaskbarInputStaysIndependent()
+    {
+        using var other = new OtherUi();
+        var tray = other.Run(() => { var w = Offscreen(); w.Show(); return Handle(w); });
+        ui.Run(() =>
+        {
+            var bar = Offscreen();
+            bar.Show();
+            nint owner = 0;
+            BarWindow.StickTo(tray, Handle(bar), ref owner, -20000, 0);
+            var owned = Native.OwnerOf(Handle(bar)) == tray;
+            var attached = Native.AttachThreadInput(Native.GetWindowThreadProcessId(Handle(bar), 0), Native.GetWindowThreadProcessId(tray, 0), false); // 还连着才拆得成
+            bar.Close();
+            Assert.True(owned);
+            Assert.False(attached);
+        });
+    }
+
+    [Fact]
+    public async Task HungBarLetsGoOfTheTaskbar()
+    {
+        using var other = new OtherUi();
+        var stuck = 0;
+        _ = Task.Run(() => BarWindow.WatchHang(other.Dispatcher, () => Interlocked.Increment(ref stuck)));
+        await Task.Delay(1800);
+        Assert.Equal(0, stuck);
+        var hang = other.Dispatcher.InvokeAsync(() => { Thread.Sleep(2200); return stuck; }).Task;
+        Assert.Equal(1, await hang); // 还卡着的时候就已经脱离
+        await Task.Delay(700);
+        Assert.Equal(1, stuck);
+    }
+
+    /// <summary>另一个界面线程，冒充任务栏或卡住的信息栏。</summary>
+    sealed class OtherUi : IDisposable
+    {
+        public System.Windows.Threading.Dispatcher Dispatcher { get; }
+        public OtherUi()
+        {
+            var ready = new TaskCompletionSource<System.Windows.Threading.Dispatcher>();
+            var thread = new Thread(() =>
+            {
+                ready.SetResult(System.Windows.Threading.Dispatcher.CurrentDispatcher);
+                System.Windows.Threading.Dispatcher.Run();
+            }) { IsBackground = true };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            Dispatcher = ready.Task.Result;
+        }
+        public T Run<T>(Func<T> action) => Dispatcher.Invoke(action);
+        public void Dispose() => Dispatcher.InvokeShutdown();
+    }
 
     /// <summary>退出时窗口先关，前台切换的回调随后还会来一次；那时再动窗口会让程序崩溃。</summary>
     [Fact]

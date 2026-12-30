@@ -11,7 +11,7 @@ using Microsoft.Win32;
 namespace TaskbarInfo;
 
 /// <summary>
-/// 贴在主任务栏空白处的透明置顶窗口。不注入、不挂到 explorer 里，所以本程序卡住也不会拖住任务栏。
+/// 贴在主任务栏空白处的透明置顶窗口。不注入 explorer，只是归任务栏所有；本程序卡住时会自动脱离，见 WatchHang。
 /// </summary>
 sealed class BarWindow : Window
 {
@@ -40,7 +40,7 @@ sealed class BarWindow : Window
     Config _config;
     CancellationTokenSource _polling = new();
     internal SettingsWindow? _settings;
-    nint _hwnd;
+    nint _hwnd, _owner; // _owner 是已经认下的任务栏，见 StickTo
     bool _closed;
     volatile FreeArea? _free; // 由后台线程更新；量到之前不显示
 
@@ -64,7 +64,7 @@ sealed class BarWindow : Window
         exit.Click += (_, _) => Application.Current.Shutdown();
         ContextMenu = new ContextMenu { Items = { settings, exit } };
         // 本窗口平时不抢焦点；开菜单时要激活，否则点别处菜单不会关
-        ContextMenuOpening += (_, _) => Native.SetForegroundWindow(_hwnd);
+        ContextMenuOpening += (_, _) => { Native.ClaimForeground(); Native.SetForegroundWindow(_hwnd); };
 
         _panel.PlacesChanged += () => Dispatcher.BeginInvoke(ShowPlaces, DispatcherPriority.ContextIdle);
         _panel.MouseLeftButtonDown += OnDragStart;
@@ -101,6 +101,7 @@ sealed class BarWindow : Window
         _onOrder = Native.OnOrderChanged(Reposition);
         SystemEvents.UserPreferenceChanged += (_, _) => Dispatcher.BeginInvoke(ApplyLook);
         _ = Task.Run(TrackFreeArea);
+        _ = Task.Run(() => WatchHang(Dispatcher, () => { Native.SetOwner(_hwnd, 0); _owner = 0; }));
 
         if (!File.Exists(Config.DefaultPath)) // 首次运行
         {
@@ -335,6 +336,7 @@ sealed class BarWindow : Window
 
     void OpenSettings()
     {
+        Native.ClaimForeground(); // 否则窗口会开在别的窗口后面
         if (_settings is null)
         {
             _settings = new SettingsWindow(_config) { Fits = Fits, FitsAt = FitsAt };
@@ -449,10 +451,34 @@ sealed class BarWindow : Window
         _add.HorizontalAlignment = _panel.Room(false) < _add.Width ? HorizontalAlignment.Right : HorizontalAlignment.Left;
         Height = bar.Height / scale;
         Visibility = Visibility.Visible;
+        StickTo(tray, _hwnd, ref _owner, left, bar.Top);
+    }
 
-        Native.GetWindowRect(_hwnd, out var me);
-        if (me.Left != left || me.Top != bar.Top || Native.IsAbove(tray, _hwnd))
-            Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, left, bar.Top, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+    /// <summary>
+    /// 放到任务栏上层。打开搜索或开始菜单时，系统会把任务栏提到普通置顶窗口够不着的层级，只有归它所有的窗口会跟着上去。
+    /// explorer 重启后任务栏是新的，要重新认。认过没有要自己记：任务栏升上去以后，系统会说没有主人，这时再认一次反而会断开。
+    /// </summary>
+    internal static void StickTo(nint tray, nint hwnd, ref nint owner, int left, int top)
+    {
+        if (owner != tray && Native.SetOwner(hwnd, tray)) owner = tray;
+        Native.GetWindowRect(hwnd, out var me);
+        if (me.Left != left || me.Top != top || Native.IsAbove(tray, hwnd))
+            Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, left, top, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+    }
+
+    /// <summary>点任务栏时，系统要等归它所有的窗口答话。所以界面一秒没反应就先脱离，恢复后 Reposition 会重新认。</summary>
+    internal static async Task WatchHang(Dispatcher ui, Action stuck)
+    {
+        while (!ui.HasShutdownStarted)
+        {
+            var alive = ui.InvokeAsync(() => { }, DispatcherPriority.Send).Task;
+            if (await Task.WhenAny(alive, Task.Delay(1000)) != alive)
+            {
+                stuck();
+                await alive;
+            }
+            await Task.Delay(500);
+        }
     }
 
     /// <summary>用 UI 自动化读任务栏上所有按钮的位置，算出两段空白。跨进程调用，放后台线程。</summary>
@@ -466,11 +492,13 @@ sealed class BarWindow : Window
         {
             try
             {
-                var root = AutomationElement.FromHandle(Native.FindWindow("Shell_TrayWnd", null));
+                var tray = Native.FindWindow("Shell_TrayWnd", null);
+                Native.GetWindowRect(tray, out var bar);
+                var root = AutomationElement.FromHandle(tray);
                 AutomationElementCollection found;
                 using (request.Activate())
                     found = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-                _free = FreeArea.From([.. found.Cast<AutomationElement>().Select(b => b.Cached)
+                _free = FreeArea.From(bar, [.. found.Cast<AutomationElement>().Select(b => b.Cached)
                     .Where(b => !b.BoundingRectangle.IsEmpty).Select(b => (b.AutomationId, b.ClassName, b.BoundingRectangle))]) ?? _free;
             }
             catch (Exception) { } // explorer 重启等情况会抛各种 COM 异常；保留旧边界，3 秒后重试
@@ -602,9 +630,14 @@ sealed class BarWindow : Window
     /// <summary>任务栏上的两段空白，屏幕物理像素：Left 到 Start，Icons 到 Right。</summary>
     internal sealed record FreeArea(int Left, int Start, int Icons, int Right)
     {
-        /// <summary>由任务栏上所有按钮的位置算出；认不出“开始”或托盘时返回 null。</summary>
-        public static FreeArea? From(IReadOnlyCollection<(string Id, string Class, Rect Box)> buttons)
+        /// <summary>
+        /// 由任务栏上所有按钮的位置算出；认不出“开始”或托盘时返回 null。
+        /// 搜索刚弹出时，系统偶尔会把整个桌面的按钮都报上来，包括副屏任务栏的，所以只认 bar 里面的。
+        /// </summary>
+        public static FreeArea? From(Native.RECT bar, IEnumerable<(string Id, string Class, Rect Box)> found)
         {
+            var buttons = found.Where(b => (b.Box.Left + b.Box.Right) / 2 is var x && (b.Box.Top + b.Box.Bottom) / 2 is var y
+                && x > bar.Left && x < bar.Right && y > bar.Top && y < bar.Bottom).ToList();
             var tray = buttons.Where(b => b.Class.StartsWith("SystemTray.")).Select(b => b.Box.Left).DefaultIfEmpty(double.NaN).Min();
             var widgets = buttons.FirstOrDefault(b => b.Id == "WidgetsButton").Box; // 没有时宽度为 0
             var icons = buttons.Where(b => !b.Class.StartsWith("SystemTray.") && b.Id != "WidgetsButton").ToList();
