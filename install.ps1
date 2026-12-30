@@ -24,8 +24,11 @@ if ($ElevatedForUser) {
             }
         }
         Stop-App $exe
-        Start-Sleep 1
-        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+        # 刚停掉时文件可能还被占着一会儿。删到一半就失败的话，新旧两版都没了
+        for ($i = 0; Test-Path $dest; $i++) {
+            try { Remove-Item $dest -Recurse -Force }
+            catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+        }
         if (-not $Uninstall) {
             Rename-Item "$dest.new" $dest
             Register-ScheduledTask $sensor `
